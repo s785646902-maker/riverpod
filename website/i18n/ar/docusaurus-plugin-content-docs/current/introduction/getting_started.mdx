@@ -169,3 +169,754 @@ plugins:
 [flutter_hooks]: https://github.com/rrousselGit/flutter_hooks
 [riverpod_lint]: https://pub.dev/packages/riverpod_lint
 [analysis_server_plugin]: https://pub.dev/packages/analysis_server_plugin
+import 'package:drift/drift.dart';
+import 'package:drift_flutter/drift_flutter.dart';
+import 'package:uuid/uuid.dart';
+
+import 'tables.dart';
+
+part 'app_database.g.dart';
+
+/// كائن مساعد لعرض رصيد طرف (عميل أو مورد) بعملة محددة
+class PartyCurrencyBalance {
+  final String currencyId;
+  final String currencyCode;
+  final String currencySymbol;
+  final double balance; // موجب = له علينا/مدين لنا بحسب الاتجاه، سالب = العكس
+
+  const PartyCurrencyBalance({
+    required this.currencyId,
+    required this.currencyCode,
+    required this.currencySymbol,
+    required this.balance,
+  });
+}
+
+/// مدخلات صنف داخل فاتورة جديدة
+class InvoiceItemInput {
+  final String productId;
+  final double quantity;
+  final double unitPrice;
+  final String? serialNumber;
+
+  const InvoiceItemInput({
+    required this.productId,
+    required this.quantity,
+    required this.unitPrice,
+    this.serialNumber,
+  });
+}
+
+/// مدخلات إنشاء فاتورة كاملة
+class CreateInvoiceInput {
+  final String type; // 'sale' | 'purchase' | 'sale_return' | 'purchase_return'
+  final String paymentType; // 'cash' | 'credit'
+  final String? partyId;
+  final String warehouseId;
+  final String currencyId;
+  final double exchangeRate;
+  final double discount;
+  final double paidAmount;
+  final String? notes;
+  final DateTime? date;
+  final List<InvoiceItemInput> items;
+
+  const CreateInvoiceInput({
+    required this.type,
+    required this.paymentType,
+    this.partyId,
+    required this.warehouseId,
+    required this.currencyId,
+    this.exchangeRate = 1.0,
+    this.discount = 0.0,
+    this.paidAmount = 0.0,
+    this.notes,
+    this.date,
+    required this.items,
+  });
+}
+
+@DriftDatabase(
+  tables: [
+    Currencies,
+    Warehouses,
+    Cashboxes,
+    Parties,
+    Categories,
+    Products,
+    StockLevels,
+    StockMovements,
+    Invoices,
+    InvoiceItems,
+    Vouchers,
+    Expenses,
+    Users,
+  ],
+)
+class AppDatabase extends _$AppDatabase {
+  AppDatabase([QueryExecutor? executor]) : super(executor ?? _openConnection());
+
+  static const _uuid = Uuid();
+
+  @override
+  int get schemaVersion => 1;
+
+  static QueryExecutor _openConnection() {
+    return driftDatabase(name: 'sami_alajmani_acc_db');
+  }
+
+  @override
+  MigrationStrategy get migration => MigrationStrategy(
+        onCreate: (Migrator m) async {
+          await m.createAll();
+          await _seedInitialData();
+        },
+        onUpgrade: (Migrator m, int from, int to) async {
+          // أضف هنا ترقيات الجداول المستقبلية عند رفع schemaVersion
+        },
+        beforeOpen: (details) async {
+          await customStatement('PRAGMA foreign_keys = ON');
+          if (details.wasCreated) {
+            await _seedInitialData();
+          }
+        },
+      );
+
+  /// إدراج بيانات أولية افتراضية عند إنشاء القاعدة لأول مرة
+  Future<void> _seedInitialData() async {
+    await transaction(() async {
+      const yerId = 'curr-yer';
+      const sarId = 'curr-sar';
+      const usdId = 'curr-usd';
+      const mainWarehouseId = 'wh-main';
+      const mainCashboxId = 'cb-main-yer';
+
+      await into(currencies).insertOnConflictUpdate(
+        CurrenciesCompanion.insert(
+          id: yerId,
+          code: 'YER',
+          name: 'ريال يمني',
+          symbol: 'ر.ي',
+          exchangeRate: const Value(1.0),
+          isBase: const Value(true),
+        ),
+      );
+
+      await into(currencies).insertOnConflictUpdate(
+        CurrenciesCompanion.insert(
+          id: sarId,
+          code: 'SAR',
+          name: 'ريال سعودي',
+          symbol: 'ر.س',
+          exchangeRate: const Value(1.0),
+          isBase: const Value(false),
+        ),
+      );
+
+      await into(currencies).insertOnConflictUpdate(
+        CurrenciesCompanion.insert(
+          id: usdId,
+          code: 'USD',
+          name: 'دولار أمريكي',
+          symbol: '\$',
+          exchangeRate: const Value(1.0),
+          isBase: const Value(false),
+        ),
+      );
+
+      await into(warehouses).insertOnConflictUpdate(
+        WarehousesCompanion.insert(
+          id: mainWarehouseId,
+          name: 'المخزن الرئيسي',
+          location: const Value('الفرع الرئيسي'),
+          isActive: const Value(true),
+        ),
+      );
+
+      await into(cashboxes).insertOnConflictUpdate(
+        CashboxesCompanion.insert(
+          id: mainCashboxId,
+          name: 'الصندوق الرئيسي (ر.ي)',
+          currencyId: yerId,
+          warehouseId: const Value(mainWarehouseId),
+          isActive: const Value(true),
+        ),
+      );
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // حساب رصيد العميل / المورد ديناميكياً لكل عملة
+  // ---------------------------------------------------------------------------
+
+  /// يحسب أرصدة الطرف مجمّعة حسب العملة.
+  /// اصطلاح الإشارة:
+  /// - موجب (+): رصيد مدين للعميل (عليه لنا) في المبيعات/الصرف.
+  /// - سالب (-): رصيد دائن للعميل (لنا عليه / للمورد) في المشتريات/القبض.
+  Future<List<PartyCurrencyBalance>> getPartyBalances(String partyId) async {
+    final allCurrencies = await select(currencies).get();
+    final partyInvoices = await (select(invoices)
+          ..where((tbl) => tbl.partyId.equals(partyId)))
+        .get();
+    final partyVouchers = await (select(vouchers)
+          ..where((tbl) => tbl.partyId.equals(partyId)))
+        .get();
+
+    final Map<String, double> totalsByCurrency = {
+      for (final c in allCurrencies) c.id: 0.0,
+    };
+
+    for (final inv in partyInvoices) {
+      final current = totalsByCurrency[inv.currencyId] ?? 0.0;
+      final remainingCredit =
+          inv.paymentType == 'credit' ? (inv.total - inv.paidAmount) : 0.0;
+
+      switch (inv.type) {
+        case 'sale':
+          totalsByCurrency[inv.currencyId] = current + remainingCredit;
+          break;
+        case 'sale_return':
+          totalsByCurrency[inv.currencyId] = current - remainingCredit;
+          break;
+        case 'purchase':
+          totalsByCurrency[inv.currencyId] = current - remainingCredit;
+          break;
+        case 'purchase_return':
+          totalsByCurrency[inv.currencyId] = current + remainingCredit;
+          break;
+      }
+    }
+
+    for (final v in partyVouchers) {
+      final current = totalsByCurrency[v.currencyId] ?? 0.0;
+      switch (v.type) {
+        case 'receipt': // سند قبض من العميل يقلل مديونيته
+          totalsByCurrency[v.currencyId] = current - v.amount;
+          break;
+        case 'payment': // سند صرف للطرف يزيد مديونيته أو يقلل ما لنا عليه
+          totalsByCurrency[v.currencyId] = current + v.amount;
+          break;
+      }
+    }
+
+    return allCurrencies
+        .map(
+          (c) => PartyCurrencyBalance(
+            currencyId: c.id,
+            currencyCode: c.code,
+            currencySymbol: c.symbol,
+            balance: totalsByCurrency[c.id] ?? 0.0,
+          ),
+        )
+        .where((b) => b.balance.abs() > 0.0001)
+        .toList();
+  }
+
+  /// بثّ حي لأرصدة الطرف لتحديث واجهة كشف الحساب تلقائياً
+  Stream<List<PartyCurrencyBalance>> watchPartyBalances(String partyId) {
+    final invoiceStream =
+        (select(invoices)..where((tbl) => tbl.partyId.equals(partyId))).watch();
+    final voucherStream =
+        (select(vouchers)..where((tbl) => tbl.partyId.equals(partyId))).watch();
+    final currencyStream = select(currencies).watch();
+
+    return Stream.multi((controller) async {
+      List<Invoice> latestInvoices = [];
+      List<Voucher> latestVouchers = [];
+      List<Currency> latestCurrencies = [];
+
+      var hasInv = false;
+      var hasVou = false;
+      var hasCur = false;
+
+      void emitIfReady() {
+        if (!hasInv || !hasVou || !hasCur || controller.isClosed) return;
+
+        final Map<String, double> totals = {
+          for (final c in latestCurrencies) c.id: 0.0,
+        };
+
+        for (final inv in latestInvoices) {
+          final cur = totals[inv.currencyId] ?? 0.0;
+          final credit =
+              inv.paymentType == 'credit' ? (inv.total - inv.paidAmount) : 0.0;
+          if (inv.type == 'sale') {
+            totals[inv.currencyId] = cur + credit;
+          } else if (inv.type == 'sale_return') {
+            totals[inv.currencyId] = cur - credit;
+          } else if (inv.type == 'purchase') {
+            totals[inv.currencyId] = cur - credit;
+          } else if (inv.type == 'purchase_return') {
+            totals[inv.currencyId] = cur + credit;
+          }
+        }
+
+        for (final v in latestVouchers) {
+          final cur = totals[v.currencyId] ?? 0.0;
+          if (v.type == 'receipt') {
+            totals[v.currencyId] = cur - v.amount;
+          } else if (v.type == 'payment') {
+            totals[v.currencyId] = cur + v.amount;
+          }
+        }
+
+        final result = latestCurrencies
+            .map(
+              (c) => PartyCurrencyBalance(
+                currencyId: c.id,
+                currencyCode: c.code,
+                currencySymbol: c.symbol,
+                balance: totals[c.id] ?? 0.0,
+              ),
+            )
+            .where((b) => b.balance.abs() > 0.0001)
+            .toList();
+
+        controller.add(result);
+      }
+
+      final sub1 = invoiceStream.listen((data) {
+        latestInvoices = data;
+        hasInv = true;
+        emitIfReady();
+      }, onError: controller.addError);
+
+      final sub2 = voucherStream.listen((data) {
+        latestVouchers = data;
+        hasVou = true;
+        emitIfReady();
+      }, onError: controller.addError);
+
+      final sub3 = currencyStream.listen((data) {
+        latestCurrencies = data;
+        hasCur = true;
+        emitIfReady();
+      }, onError: controller.addError);
+
+      controller.onCancel = () async {
+        await sub1.cancel();
+        await sub2.cancel();
+        await sub3.cancel();
+      };
+    });
+  }
+
+  // ---------------------------------------------------------------------------
+  // حفظ الفاتورة وتحديث المخزون داخل Transaction واحدة
+  // ---------------------------------------------------------------------------
+
+  Future<String> createInvoiceWithStock(CreateInvoiceInput input) async {
+    if (input.items.isEmpty) {
+      throw ArgumentError('يجب إضافة صنف واحد على الأقل للفاتورة.');
+    }
+
+    return transaction(() async {
+      final invoiceId = _uuid.v4();
+      final invoiceDate = input.date ?? DateTime.now();
+
+      // 1. توليد رقم تسلسلي للفاتورة حسب النوع
+      final existingNumbers = await (selectOnly(invoices)
+            ..addColumns([invoices.invoiceNumber.max()])
+            ..where(invoices.type.equals(input.type)))
+          .getSingle();
+      final maxNumber = existingNumbers.read(invoices.invoiceNumber.max()) ?? 0;
+      final nextNumber = maxNumber + 1;
+
+      // 2. حساب الإجماليات
+      double subtotal = 0.0;
+      for (final item in input.items) {
+        subtotal += item.quantity * item.unitPrice;
+      }
+      final total = (subtotal - input.discount).clamp(0.0, double.infinity);
+      final paid = input.paymentType == 'cash'
+          ? total
+          : input.paidAmount.clamp(0.0, total);
+
+      // 3. إدراج رأس الفاتورة
+      await into(invoices).insert(
+        InvoicesCompanion.insert(
+          id: invoiceId,
+          invoiceNumber: nextNumber,
+          type: input.type,
+          paymentType: input.paymentType,
+          partyId: Value(input.partyId),
+          warehouseId: input.warehouseId,
+          currencyId: input.currencyId,
+          exchangeRate: Value(input.exchangeRate),
+          subtotal: Value(subtotal),
+          discount: Value(input.discount),
+          total: Value(total),
+          paidAmount: Value(paid),
+          notes: Value(input.notes),
+          date: Value(invoiceDate),
+          updatedAt: Value(invoiceDate),
+          syncStatus: const Value('pending'),
+        ),
+      );
+
+      // 4. تحديد اتجاه حركة المخزون بحسب نوع الفاتورة
+      final isOutgoing = input.type == 'sale' || input.type == 'purchase_return';
+      final movementType = switch (input.type) {
+        'sale' => 'sale',
+        'purchase' => 'purchase',
+        'sale_return' => 'return_in',
+        'purchase_return' => 'return_out',
+        _ => 'adjustment',
+      };
+
+      // 5. إدراج بنود الفاتورة وتحديث أرصدة وسجل المخزون
+      for (final item in input.items) {
+        final itemTotal = item.quantity * item.unitPrice;
+        await into(invoiceItems).insert(
+          InvoiceItemsCompanion.insert(
+            id: _uuid.v4(),
+            invoiceId: invoiceId,
+            productId: item.productId,
+            quantity: item.quantity,
+            unitPrice: item.unitPrice,
+            total: itemTotal,
+            serialNumber: Value(item.serialNumber),
+          ),
+        );
+
+        final quantityDelta = isOutgoing ? -item.quantity : item.quantity;
+
+        // تسجيل حركة المخزون
+        await into(stockMovements).insert(
+          StockMovementsCompanion.insert(
+            id: _uuid.v4(),
+            productId: item.productId,
+            warehouseId: input.warehouseId,
+            type: movementType,
+            quantityChange: quantityDelta,
+            referenceId: Value(invoiceId),
+            notes: Value('فاتورة رقم #$nextNumber'),
+            createdAt: Value(invoiceDate),
+          ),
+        );
+
+        // البحث عن رصيد الصنف الحالي في المخزن
+        final existingStock = await (select(stockLevels)
+              ..where(
+                (tbl) =>
+                    tbl.productId.equals(item.productId) &
+                    tbl.warehouseId.equals(input.warehouseId),
+              ))
+            .getSingleOrNull();
+
+        if (existingStock == null) {
+          await into(stockLevels).insert(
+            StockLevelsCompanion.insert(
+              id: _uuid.v4(),
+              productId: item.productId,
+              warehouseId: input.warehouseId,
+              quantity: Value(quantityDelta),
+              updatedAt: Value(invoiceDate),
+            ),
+          );
+        } else {
+          final updatedQty = existingStock.quantity + quantityDelta;
+          await (update(stockLevels)
+                ..where((tbl) => tbl.id.equals(existingStock.id)))
+              .write(
+            StockLevelsCompanion(
+              quantity: Value(updatedQty),
+              updatedAt: Value(invoiceDate),
+            ),
+          );
+        }
+      }
+
+      return invoiceId;
+    });
+  }
+}
+name: sami_alajmani_acc
+description: تطبيق محاسبة وإدارة ديون ومخزون - سامي العجماني
+publish_to: 'none'
+version: 1.0.0+1
+
+environment:
+  sdk: ^3.5.0
+
+dependencies:
+  flutter:
+    sdk: flutter
+  flutter_localizations:
+    sdk: flutter
+
+  # قاعدة البيانات المحلية (SQLite / Drift)
+  drift: ^2.36.0
+  drift_flutter: ^0.2.4
+  sqlite3_flutter_libs: ^0.5.28
+  path_provider: ^2.1.5
+  path: ^1.9.1
+
+  # إدارة الحالة (State Management)
+  flutter_riverpod: ^3.0.0
+
+  # المعرفات الفريدة والتنسيق
+  uuid: ^4.5.1
+  intl: ^0.20.2
+
+  # الأمان والخصوصية (البصمة وتشفير المفاتيح)
+  local_auth: ^2.3.0
+  flutter_secure_storage: ^9.2.4
+
+  # التقارير، الطباعة الحرارية، والملفات
+  pdf: ^3.11.3
+  printing: ^5.14.2
+  excel: ^4.0.6
+
+  # الباركود والروابط (واتساب)
+  mobile_scanner: ^6.0.6
+  url_launcher: ^6.3.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+  drift_dev: ^2.36.0
+  build_runner: ^2.4.15
+
+flutter:
+  uses-material-design: true
+import 'package:drift/drift.dart';
+
+// -----------------------------------------------------------------------------
+// 1. الجداول الأساسية (التعريفات)
+// -----------------------------------------------------------------------------
+
+/// جدول العملات (ريال يمني، سعودي، دولار...)
+@DataClassName('Currency')
+class Currencies extends Table {
+  TextColumn get id => text()(); // UUID
+  TextColumn get code => text().withLength(min: 2, max: 10).unique()(); // YER, SAR, USD
+  TextColumn get name => text()(); // ريال يمني
+  TextColumn get symbol => text()(); // ر.ي
+  RealColumn get exchangeRate => real().withDefault(const Constant(1.0))(); // مقابل العملة الأساسية
+  BoolColumn get isBase => boolean().withDefault(const Constant(false))();
+  DateTimeColumn get updatedAt => dateTime().withDefault(currentDateAndTime)();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+/// جدول المخازن والفروع
+@DataClassName('Warehouse')
+class Warehouses extends Table {
+  TextColumn get id => text()(); // UUID
+  TextColumn get name => text()();
+  TextColumn get location => text().nullable()();
+  BoolColumn get isActive => boolean().withDefault(const Constant(true))();
+  DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+/// جدول الصناديق والبنوك والمحافظ الإلكترونية
+@DataClassName('Cashbox')
+class Cashboxes extends Table {
+  TextColumn get id => text()(); // UUID
+  TextColumn get name => text()(); // الصندوق الرئيسي، الكريمي، جوالي...
+  TextColumn get currencyId => text().references(Currencies, #id)();
+  TextColumn get warehouseId => text().nullable().references(Warehouses, #id)();
+  BoolColumn get isActive => boolean().withDefault(const Constant(true))();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+/// جدول العملاء والموردين
+@DataClassName('Party')
+class Parties extends Table {
+  TextColumn get id => text()(); // UUID
+  /// نوع الطرف: 'customer' | 'supplier' | 'both'
+  TextColumn get type => text()();
+  TextColumn get name => text()();
+  TextColumn get phone => text().nullable()();
+  TextColumn get address => text().nullable()();
+  RealColumn get creditLimit => real().withDefault(const Constant(0.0))(); // سقف المديونية
+  TextColumn get notes => text().nullable()();
+  DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
+  DateTimeColumn get updatedAt => dateTime().withDefault(currentDateAndTime)();
+  /// حالة المزامنة: 'pending' | 'synced' | 'deleted'
+  TextColumn get syncStatus => text().withDefault(const Constant('pending'))();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+// -----------------------------------------------------------------------------
+// 2. جداول الأصناف والمخزون
+// -----------------------------------------------------------------------------
+
+/// جدول تصنيفات الأصناف (إطارات، زيوت، بطاريات، طاقة شمسية...)
+@DataClassName('Category')
+class Categories extends Table {
+  TextColumn get id => text()(); // UUID
+  TextColumn get name => text().unique()();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+/// جدول الأصناف والمنتجات
+@DataClassName('Product')
+class Products extends Table {
+  TextColumn get id => text()(); // UUID
+  TextColumn get categoryId => text().nullable().references(Categories, #id)();
+  TextColumn get name => text()();
+  TextColumn get barcode => text().nullable().unique()();
+  TextColumn get unit => text().withDefault(const Constant('حبة'))();
+  RealColumn get purchasePrice => real().withDefault(const Constant(0.0))();
+  RealColumn get salePrice => real().withDefault(const Constant(0.0))();
+  TextColumn get currencyId => text().references(Currencies, #id)();
+  RealColumn get minStock => real().withDefault(const Constant(0.0))(); // حد التنبيه
+  /// تفعيل تتبع الرقم التسلسلي والضمان (للبطاريات والمنظمات والإنفرترات)
+  BoolColumn get hasSerial => boolean().withDefault(const Constant(false))();
+  DateTimeColumn get updatedAt => dateTime().withDefault(currentDateAndTime)();
+  TextColumn get syncStatus => text().withDefault(const Constant('pending'))();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+/// أرصدة المخزون الحالية لكل صنف داخل كل مخزن
+@DataClassName('StockLevel')
+class StockLevels extends Table {
+  TextColumn get id => text()(); // UUID
+  TextColumn get productId => text().references(Products, #id)();
+  TextColumn get warehouseId => text().references(Warehouses, #id)();
+  RealColumn get quantity => real().withDefault(const Constant(0.0))();
+  DateTimeColumn get updatedAt => dateTime().withDefault(currentDateAndTime)();
+
+  @override
+  Set<Column> get primaryKey => {id};
+
+  @override
+  List<Set<Column>> get uniqueKeys => [
+        {productId, warehouseId}, // سجل واحد فقط لكل صنف داخل كل مخزن
+      ];
+}
+
+/// سجل حركة المخزون (مبيعات، مشتريات، تحويل بين مخازن، تسوية جرد)
+@DataClassName('StockMovement')
+class StockMovements extends Table {
+  TextColumn get id => text()(); // UUID
+  TextColumn get productId => text().references(Products, #id)();
+  TextColumn get warehouseId => text().references(Warehouses, #id)();
+  /// النوع: 'sale' | 'purchase' | 'return_in' | 'return_out' | 'transfer_in' | 'transfer_out' | 'adjustment'
+  TextColumn get type => text()();
+  RealColumn get quantityChange => real()(); // موجب للإضافة، سالب للخصم
+  TextColumn get referenceId => text().nullable()(); // معرف الفاتورة أو أمر التحويل
+  TextColumn get notes => text().nullable()();
+  DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+// -----------------------------------------------------------------------------
+// 3. جداول الفواتير والعمليات المالية
+// -----------------------------------------------------------------------------
+
+/// رأس الفواتير (بيع، شراء، مرتجع بيع، مرتجع شراء)
+@DataClassName('Invoice')
+class Invoices extends Table {
+  TextColumn get id => text()(); // UUID
+  IntColumn get invoiceNumber => integer()(); // رقم تسلسلي للعرض والطباعة
+  /// النوع: 'sale' | 'purchase' | 'sale_return' | 'purchase_return'
+  TextColumn get type => text()();
+  /// طريقة الدفع: 'cash' | 'credit'
+  TextColumn get paymentType => text()();
+  TextColumn get partyId => text().nullable().references(Parties, #id)();
+  TextColumn get warehouseId => text().references(Warehouses, #id)();
+  TextColumn get currencyId => text().references(Currencies, #id)();
+  RealColumn get exchangeRate => real().withDefault(const Constant(1.0))(); // سعر الصرف لحظة إصدار الفاتورة
+  RealColumn get subtotal => real().withDefault(const Constant(0.0))();
+  RealColumn get discount => real().withDefault(const Constant(0.0))();
+  RealColumn get total => real().withDefault(const Constant(0.0))();
+  RealColumn get paidAmount => real().withDefault(const Constant(0.0))();
+  TextColumn get notes => text().nullable()();
+  DateTimeColumn get date => dateTime().withDefault(currentDateAndTime)();
+  DateTimeColumn get updatedAt => dateTime().withDefault(currentDateAndTime)();
+  TextColumn get syncStatus => text().withDefault(const Constant('pending'))();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+/// تفاصيل أصناف الفاتورة
+@DataClassName('InvoiceItem')
+class InvoiceItems extends Table {
+  TextColumn get id => text()(); // UUID
+  TextColumn get invoiceId => text().references(Invoices, #id, onDelete: KeyAction.cascade)();
+  TextColumn get productId => text().references(Products, #id)();
+  RealColumn get quantity => real()();
+  RealColumn get unitPrice => real()();
+  RealColumn get total => real()();
+  TextColumn get serialNumber => text().nullable()(); // للبطاريات/الضمان
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+/// سندات القبض والصرف
+@DataClassName('Voucher')
+class Vouchers extends Table {
+  TextColumn get id => text()(); // UUID
+  IntColumn get voucherNumber => integer()();
+  /// النوع: 'receipt' (قبض) | 'payment' (صرف)
+  TextColumn get type => text()();
+  TextColumn get partyId => text().references(Parties, #id)();
+  TextColumn get cashboxId => text().references(Cashboxes, #id)();
+  TextColumn get currencyId => text().references(Currencies, #id)();
+  RealColumn get amount => real()();
+  RealColumn get exchangeRate => real().withDefault(const Constant(1.0))();
+  TextColumn get note => text().nullable()();
+  DateTimeColumn get date => dateTime().withDefault(currentDateAndTime)();
+  TextColumn get syncStatus => text().withDefault(const Constant('pending'))();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+/// المصروفات اليومية (إيجار، كهرباء، رواتب...)
+@DataClassName('Expense')
+class Expenses extends Table {
+  TextColumn get id => text()(); // UUID
+  TextColumn get title => text()();
+  RealColumn get amount => real()();
+  TextColumn get currencyId => text().references(Currencies, #id)();
+  TextColumn get cashboxId => text().references(Cashboxes, #id)();
+  DateTimeColumn get date => dateTime().withDefault(currentDateAndTime)();
+  TextColumn get notes => text().nullable()();
+  TextColumn get syncStatus => text().withDefault(const Constant('pending'))();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
+// -----------------------------------------------------------------------------
+// 4. المستخدمون والصلاحيات
+// -----------------------------------------------------------------------------
+
+/// جدول الموظفين وصلاحيات الوصول
+@DataClassName('User')
+class Users extends Table {
+  TextColumn get id => text()(); // UUID
+  TextColumn get name => text()();
+  TextColumn get phone => text().nullable()();
+  TextColumn get pinHash => text()(); // رمز الدخول مشفراً (لا يُحفظ نصاً صريحاً)
+  /// الدور: 'admin' | 'cashier' | 'storekeeper'
+  TextColumn get role => text().withDefault(const Constant('cashier'))();
+  TextColumn get permissionsJson => text().withDefault(const Constant('{}'))();
+  BoolColumn get isActive => boolean().withDefault(const Constant(true))();
+  DateTimeColumn get createdAt => dateTime().withDefault(currentDateAndTime)();
+
+  @override
+  Set<Column> get primaryKey => {id};
+}
+
